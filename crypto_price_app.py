@@ -4,11 +4,8 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
 import base64
-from bs4 import BeautifulSoup
+import os
 import requests
-import json
-from cryptocmd import CmcScraper
-import datetime as dt
 
 
 # Set Page to expand to full width
@@ -21,15 +18,15 @@ st.image(image, width=500)
 # Title
 st.title('Crypto Web App')
 st.markdown("""
-This app retrieves prices along with other information regarding different cryptocurrencies from **CoinMarketCap**!
+This app retrieves prices along with other information regarding different cryptocurrencies from **CoinGecko**!
 """)
 
 # About
 expander_bar = st.expander('About')
 expander_bar.markdown("""
-* **Made By:** <Your Name>
-* **Data source:** [CoinMarketCap](http://coinmarketcap.com).
-* **Credit:** Web scraper adapted from the Medium article *[Web Scraping Crypto Prices With Python](https://towardsdatascience.com/web-scraping-crypto-prices-with-python-41072ea5b5bf)* written by [Bryan Feng](https://medium.com/@bryanf).
+* **Made By:** Binesh Kumar
+* **Data source:** [CoinGecko](https://www.coingecko.com).
+* **Credit:** Based on a web scraper app by [Bryan Feng](https://medium.com/@bryanf).
 """)
 
 # Divide Page into columns
@@ -44,62 +41,42 @@ currency_price_unit = col1.selectbox('Select currency for price',
 
 #---------------------------------#
 
-def load_data():
-    cmc = requests.get('https://coinmarketcap.com')
-    soup = BeautifulSoup(cmc.content, 'html.parser')
+API = 'https://api.coingecko.com/api/v3'
 
-    data = soup.find('script', id='__NEXT_DATA__', type='application/json')
-    coin_data = json.loads(data.contents[0])
+def get_json(path, **params):
+    key = os.getenv('COINGECKO_API_KEY')
+    headers = {'x-cg-demo-api-key': key} if key else {}
+    r = requests.get(API + path, params=params, headers=headers, timeout=20)
+    r.raise_for_status()
+    return r.json()
 
-    global_metrics = coin_data['props']['pageProps']['globalMetrics']
-    total_marketcap = global_metrics['marketCap']
-    btc_market_share = global_metrics['btcDominance']
-    eth_market_share = global_metrics['ethDominance']
+@st.cache_data(ttl=300)
+def load_data(currency):
+    coins = get_json('/coins/markets', vs_currency=currency.lower(),
+                     order='market_cap_desc', per_page=100, page=1,
+                     price_change_percentage='1h,24h,7d')
+    metrics = get_json('/global')['data']
 
-    initialState = coin_data['props']['initialState']
-    latest_listing_data = json.loads(initialState)['cryptocurrency']['listingLatest']['data']
-    
-    
-    keysArr = latest_listing_data[0]['keysArr']
-    listings = latest_listing_data[1:]
+    df = pd.DataFrame(coins)
+    df['symbol'] = df['symbol'].str.upper()
+    df = df.drop_duplicates('symbol')
+    df = df[['id', 'symbol', 'market_cap',
+             'price_change_percentage_1h_in_currency',
+             'price_change_percentage_24h_in_currency',
+             'price_change_percentage_7d_in_currency',
+             'current_price', 'total_volume']]
+    df.columns = ['coin_name', 'coin_symbol', 'market_cap', 'percent_change_1h',
+                  'percent_change_24h', 'percent_change_7d', 'price', 'volume_24h']
 
-    query = 'quote.' + currency_price_unit + '.'
+    return (df, metrics['total_market_cap'][currency.lower()],
+            metrics['market_cap_percentage']['btc'],
+            metrics['market_cap_percentage']['eth'])
 
-    coin_name = []
-    coin_symbol = []
-    market_cap = []
-    percent_change_1h = []
-    percent_change_24h = []
-    percent_change_7d = []
-    price = []
-    volume_24h = []
-
-    for i in listings:
-
-      i = {key : value for key, value in zip(keysArr, i)}
-
-      coin_name.append(i['slug'])
-      coin_symbol.append(i['symbol'])
-      price.append(i[query+'price'])
-      percent_change_1h.append(i[query+'percentChange1h'])
-      percent_change_24h.append(i[query+'percentChange24h'])
-      percent_change_7d.append(i[query+'percentChange7d'])
-      market_cap.append(i[query+'marketCap'])
-      volume_24h.append(i[query+'volume24h'])
-
-    df = pd.DataFrame(columns=['coin_name', 'coin_symbol', 'market_cap', 'percent_change_1h', 'percent_change_24h', 'percent_change_7d', 'price', 'volume_24h'])
-    df['coin_name'] = coin_name
-    df['coin_symbol'] = coin_symbol
-    df['price'] = price
-    df['percent_change_1h'] = percent_change_1h
-    df['percent_change_24h'] = percent_change_24h
-    df['percent_change_7d'] = percent_change_7d
-    df['market_cap'] = market_cap
-    df['volume_24h'] = volume_24h
-
-    return df, total_marketcap, btc_market_share, eth_market_share
-
-df, total_marketcap, btc_market_share, eth_market_share = load_data()
+try:
+    df, total_marketcap, btc_market_share, eth_market_share = load_data(currency_price_unit)
+except requests.RequestException as e:
+    st.error(f'CoinGecko request failed (rate limit or network). Wait 1 minute and refresh. {e}')
+    st.stop()
 
 #---------------------------------#
 
@@ -143,7 +120,7 @@ col2.subheader(f'Bar plot of % Price Change')
 col2.write(f'*Last {percent_timeframe} period*')
 
 # Plotting Horizontal Bar Chart
-plt.style.use('seaborn')
+sns.set_theme()
 
 fig, ax = plt.subplots()
 ax.barh(bar_chart_df['coin_symbol'],
@@ -237,17 +214,13 @@ _________________________
 """)
 
 # Getting Historical Time Series Data
-# Using cryptocmd - Cryptocurrency historical market price data scrapper
-@st.cache(max_entries=25, ttl=86400)
-def get_historical_time_series_data(crypto_symbol, startdate, endate):
-
-  # initialise scraper with time interval
-  scraper = CmcScraper(crypto_symbol, startdate, endate)
-
-  # get dataframe for the data
-  historical_timeseries_df = scraper.get_dataframe()
-
-  return historical_timeseries_df
+@st.cache_data(max_entries=25, ttl=3600)
+def get_historical_time_series_data(coin_id):
+    data = get_json(f'/coins/{coin_id}/market_chart',
+                    vs_currency='usd', days=30, interval='daily')
+    history = pd.DataFrame(data['prices'], columns=['Date', 'Close'])
+    history['Date'] = pd.to_datetime(history['Date'], unit='ms')
+    return history
 
 # Select crypto
 selected_crypto = col3.selectbox('Select crypto', (df['coin_symbol']))
@@ -255,15 +228,13 @@ selected_crypto = col3.selectbox('Select crypto', (df['coin_symbol']))
 # Heading for Line Graph
 col3.header(f'{selected_crypto} over the last 30 days')
 
-today = dt.date.today()
-month_ago = today - dt.timedelta(days=30)
+coin_id = df.loc[df['coin_symbol'] == selected_crypto, 'coin_name'].iloc[0]
 
-# Convert to '%d-%m-%Y' string format
-today = today.strftime('%d-%m-%Y')
-month_ago = month_ago.strftime('%d-%m-%Y')
-
-historical_timeseries_df =\
-   get_historical_time_series_data(selected_crypto, month_ago, today)         
+try:
+    historical_timeseries_df = get_historical_time_series_data(coin_id)
+except requests.RequestException as e:
+    col3.error(f'Could not load history. Wait 1 minute and refresh. {e}')
+    st.stop()
 
 # Plot Line Graph
 fig, ax = plt.subplots()
